@@ -41,6 +41,20 @@ class MainActivity : Activity() {
 
     override fun onCreate(s: Bundle?) {
         super.onCreate(s)
+        try {
+            init()
+        } catch (e: Throwable) {
+            setContentView(ScrollView(this).apply {
+                addView(TextView(this@MainActivity).apply {
+                    text = android.util.Log.getStackTraceString(e)
+                    textSize = 12f
+                    setTextIsSelectable(true)
+                })
+            })
+        }
+    }
+
+    private fun init() {
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(16), dp(24), dp(16), dp(24))
@@ -69,9 +83,13 @@ class MainActivity : Activity() {
         root.addView(Button(this).apply {
             text = "Save & start"
             setOnClickListener {
-                save()
-                startForegroundService(Intent(this@MainActivity, LessonService::class.java))
-                Toast.makeText(this@MainActivity, "Saved. Check your lock screen.", Toast.LENGTH_LONG).show()
+                try {
+                    save()
+                    startForegroundService(Intent(this@MainActivity, LessonService::class.java))
+                    Toast.makeText(this@MainActivity, "Saved. Check your lock screen.", Toast.LENGTH_LONG).show()
+                } catch (e: Throwable) {
+                    Toast.makeText(this@MainActivity, "Error: " + e, Toast.LENGTH_LONG).show()
+                }
             }
         })
         root.addView(Button(this).apply {
