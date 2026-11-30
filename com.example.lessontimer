@@ -1,0 +1,227 @@
+package com.example.lessontimer
+
+import android.Manifest
+import android.app.*
+import android.content.*
+import android.content.pm.ServiceInfo
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.view.Gravity
+import android.widget.*
+import java.util.Calendar
+import java.util.Locale
+
+data class Lesson(val name: String, val start: Int, val end: Int) // minutes from midnight
+
+object Store {
+    const val DEFAULT = "Lesson 1|08:30|09:15\nLesson 2|09:25|10:10\nLesson 3|10:20|11:05\nLesson 4|11:15|12:00"
+
+    fun prefs(c: Context): SharedPreferences = c.getSharedPreferences("p", 0)
+    fun fmt(m: Int): String = String.format(Locale.US, "%02d:%02d", m / 60, m % 60)
+    private fun parse(s: String): Int {
+        val p = s.split(":")
+        return p[0].toInt() * 60 + p[1].toInt()
+    }
+
+    fun load(c: Context): List<Lesson> {
+        val raw = prefs(c).getString("lessons", null) ?: DEFAULT
+        return raw.lines().mapNotNull {
+            val p = it.split("|")
+            if (p.size == 3) try { Lesson(p[0], parse(p[1]), parse(p[2])) } catch (e: Exception) { null } else null
+        }.sortedBy { it.start }
+    }
+}
+
+class MainActivity : Activity() {
+    private lateinit var box: LinearLayout
+    private lateinit var weekdays: CheckBox
+
+    private fun dp(x: Int) = (x * resources.displayMetrics.density).toInt()
+
+    override fun onCreate(s: Bundle?) {
+        super.onCreate(s)
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(24), dp(16), dp(24))
+        }
+        setContentView(ScrollView(this).apply { addView(root) })
+
+        root.addView(TextView(this).apply { text = "Lesson Timer - schedule"; textSize = 22f })
+        box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        root.addView(box)
+        Store.load(this).forEach { addRow(it.name, it.start, it.end) }
+
+        root.addView(Button(this).apply {
+            text = "+ Add lesson"
+            setOnClickListener {
+                val last = if (box.childCount > 0)
+                    ((box.getChildAt(box.childCount - 1) as LinearLayout).getChildAt(2) as Button).tag as Int
+                else 8 * 60
+                addRow("Lesson ${box.childCount + 1}", last + 10, last + 55)
+            }
+        })
+        weekdays = CheckBox(this).apply {
+            text = "Weekdays only (Mon-Fri)"
+            isChecked = Store.prefs(this@MainActivity).getBoolean("weekdays", true)
+        }
+        root.addView(weekdays)
+        root.addView(Button(this).apply {
+            text = "Save & start"
+            setOnClickListener {
+                save()
+                startForegroundService(Intent(this@MainActivity, LessonService::class.java))
+                Toast.makeText(this@MainActivity, "Saved. Check your lock screen.", Toast.LENGTH_LONG).show()
+            }
+        })
+        root.addView(Button(this).apply {
+            text = "Stop"
+            setOnClickListener { stopService(Intent(this@MainActivity, LessonService::class.java)) }
+        })
+
+        if (Build.VERSION.SDK_INT >= 33) {
+            requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
+        }
+    }
+
+    private fun timeButton(m: Int) = Button(this).apply {
+        tag = m
+        text = Store.fmt(m)
+        setOnClickListener {
+            val cur = tag as Int
+            TimePickerDialog(this@MainActivity, { _, h, mi ->
+                tag = h * 60 + mi
+                text = Store.fmt(h * 60 + mi)
+            }, cur / 60, cur % 60, true).show()
+        }
+    }
+
+    private fun addRow(name: String, start: Int, end: Int) {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        row.addView(EditText(this).apply {
+            setText(name)
+            setSingleLine()
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        row.addView(timeButton(start))
+        row.addView(timeButton(end))
+        row.addView(Button(this).apply {
+            text = "X"
+            setOnClickListener { box.removeView(row) }
+        })
+        box.addView(row)
+    }
+
+    private fun save() {
+        val data = (0 until box.childCount).joinToString("\n") { i ->
+            val r = box.getChildAt(i) as LinearLayout
+            val n = (r.getChildAt(0) as EditText).text.toString()
+                .replace("|", " ").replace("\n", " ").ifBlank { "Lesson" }
+            val a = (r.getChildAt(1) as Button).tag as Int
+            val b = (r.getChildAt(2) as Button).tag as Int
+            "$n|${Store.fmt(a)}|${Store.fmt(b)}"
+        }
+        Store.prefs(this).edit()
+            .putString("lessons", data)
+            .putBoolean("weekdays", weekdays.isChecked)
+            .apply()
+    }
+}
+
+class LessonService : Service() {
+    private val tick = object : BroadcastReceiver() {
+        override fun onReceive(c: Context, i: Intent) = refresh()
+    }
+
+    override fun onBind(i: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        val ch = NotificationChannel("lessons", "Lesson timer", NotificationManager.IMPORTANCE_LOW)
+        ch.lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        getSystemService(NotificationManager::class.java).createNotificationChannel(ch)
+
+        val f = IntentFilter().apply {
+            addAction(Intent.ACTION_TIME_TICK)
+            addAction(Intent.ACTION_TIME_CHANGED)
+            addAction(Intent.ACTION_TIMEZONE_CHANGED)
+        }
+        if (Build.VERSION.SDK_INT >= 33) registerReceiver(tick, f, Context.RECEIVER_NOT_EXPORTED)
+        else registerReceiver(tick, f)
+    }
+
+    override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
+        val n = build()
+        if (Build.VERSION.SDK_INT >= 34)
+            startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        else startForeground(1, n)
+        return START_STICKY
+    }
+
+    override fun onDestroy() {
+        unregisterReceiver(tick)
+        super.onDestroy()
+    }
+
+    private fun refresh() {
+        getSystemService(NotificationManager::class.java).notify(1, build())
+    }
+
+    private fun build(): Notification {
+        var lessons = Store.load(this)
+        val cal = Calendar.getInstance()
+        val dow = cal.get(Calendar.DAY_OF_WEEK)
+        if (Store.prefs(this).getBoolean("weekdays", true) &&
+            (dow == Calendar.SATURDAY || dow == Calendar.SUNDAY)) lessons = emptyList()
+
+        val nowMs = (cal.get(Calendar.HOUR_OF_DAY) * 3600L + cal.get(Calendar.MINUTE) * 60L +
+                cal.get(Calendar.SECOND)) * 1000L + cal.get(Calendar.MILLISECOND)
+        val nowMin = (nowMs / 60000).toInt()
+
+        val cur = lessons.firstOrNull { nowMin >= it.start && nowMin < it.end }
+        val next = lessons.firstOrNull { it.start > nowMin }
+        val title: String
+        var text = ""
+        var target: Int? = null
+
+        if (cur != null) {
+            val after = lessons.firstOrNull { it.start >= cur.end }
+            title = "Now: ${cur.name} (until ${Store.fmt(cur.end)})"
+            text = if (after != null) "Next: ${after.name} ${Store.fmt(after.start)}-${Store.fmt(after.end)}"
+            else "Last lesson of the day"
+            target = cur.end
+        } else if (next != null) {
+            val started = lessons.any { it.end <= nowMin }
+            title = if (started) "Break - time until bell" else "Before first lesson"
+            text = "Next: ${next.name} ${Store.fmt(next.start)}-${Store.fmt(next.end)}"
+            target = next.start
+        } else {
+            title = "No more lessons today"
+        }
+
+        val b = Notification.Builder(this, "lessons")
+            .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+            .setContentTitle(title)
+            .setContentText(text)
+            .setStyle(Notification.BigTextStyle().bigText(text))
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setContentIntent(
+                PendingIntent.getActivity(
+                    this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE
+                )
+            )
+        if (target != null) {
+            val remaining = target * 60000L - nowMs
+            b.setWhen(System.currentTimeMillis() + remaining)
+                .setShowWhen(true)
+                .setUsesChronometer(true)
+                .setChronometerCountDown(true)
+        }
+        return b.build()
+    }
+}
